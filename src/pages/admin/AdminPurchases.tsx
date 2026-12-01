@@ -145,8 +145,18 @@ export default function AdminPurchases() {
       linkedMap.get(t.purchase_id)!.push(t.transaction_date);
     });
     const purchaseMap = new Map(purchases.map(p => [p.id, p]));
-    const custMap = new Map(customers.map(c => [c.id, c]));
-    const spMap = new Map(salespersons.map(s => [s.id, s.name]));
+    // 业务员/客户没加载完时先补拉一次，避免首屏分组错乱
+    let spList = salespersons, custList = customers;
+    if (custList.length === 0 || spList.length === 0) {
+      const [spRes, custRes] = await Promise.all([
+        supabase.from('salespersons').select('*').order('name'),
+        supabase.from('customers').select('*').order('code'),
+      ]);
+      if (spRes.data) { spList = spRes.data as Salesperson[]; setSalespersons(spList); }
+      if (custRes.data) { custList = custRes.data as Customer[]; setCustomers(custList); }
+    }
+    const custMap = new Map(custList.map(c => [c.id, c]));
+    const spMap = new Map(spList.map(s => [s.id, s.name]));
 
     // 当月流水：业务类型是采购/换汇的（与采购单创建时间无关；买美金这类不算）
     const month = filterMonth || dayjs().format('YYYY-MM');
@@ -181,7 +191,7 @@ export default function AdminPurchases() {
         salesperson_id: cust?.salesperson_id || '',
         salesperson_name: spMap.get(cust?.salesperson_id || '') || '—',
         currency: t.currency, amount: t.amount, exchange_rate: t.exchange_rate,
-        theoretical_cost: t.theoretical_cost, notes: t.notes || '',
+        theoretical_cost: t.theoretical_cost, notes: '',
         is_public: isPublic,
         purchase_id: t.purchase_id || '',
         quoted_price: undefined, actual_cost: undefined, profit: undefined,
@@ -191,11 +201,12 @@ export default function AdminPurchases() {
       });
     });
 
-    // 匹配上的：采购数据并进流水同一行（每个采购单只在第一行显示报价/利润）
+    // 匹配上的：采购数据并进流水同一行（每个采购单只在第一行显示报价/利润；备注用采购单备注，不用流水备注）
     const purchaseSeen = new Set<string>();
     flowRows.forEach(r => {
       const p = r._purchase;
       if (!p) return;
+      r.notes = p.notes || '';
       if (!purchaseSeen.has(p.id)) {
         purchaseSeen.add(p.id);
         r._showPrice = true;
@@ -674,9 +685,7 @@ export default function AdminPurchases() {
   const overviewColumns = [
     {
       title: '客户代号', dataIndex: 'customer_code', key: 'customer', width: 110,
-      render: (c: string, r: any) => r._rowKind === 'purchase'
-        ? <Tag color="orange" style={{ fontWeight: 600 }}>{c} 采购单</Tag>
-        : <Tag color="blue" style={{ fontWeight: 600 }}>{c}</Tag>,
+      render: (c: string) => <Tag color="blue" style={{ fontWeight: 600 }}>{c}</Tag>,
     },
     { title: '币种', dataIndex: 'currency', key: 'currency', width: 60, render: (v: string) => v || '—' },
     { title: '金额', dataIndex: 'amount', key: 'amt', width: 95, render: (v: number) => v != null ? v.toLocaleString() : '—' },
@@ -704,7 +713,23 @@ export default function AdminPurchases() {
         return <span style={{ color: '#1677ff' }}>{v.toLocaleString()}</span>;
       },
     },
-    { title: '备注', dataIndex: 'notes', key: 'notes', width: 160, ellipsis: true, render: (v: string) => v || '—' },
+    {
+      title: '备注', dataIndex: 'notes', key: 'notes', width: 180,
+      render: (v: string, r: any) => r._purchase ? (
+        <Input
+          size="small"
+          defaultValue={v || ''}
+          placeholder="写备注"
+          onBlur={async (e) => {
+            const val = e.target.value.trim();
+            if (val === (v || '')) return;
+            await supabase.from('purchases').update({ notes: val || null, updated_at: new Date().toISOString() }).eq('id', r._purchase.id);
+            message.success('备注已保存');
+            loadData();
+          }}
+        />
+      ) : '—',
+    },
     {
       title: '公户', key: 'pub', width: 55,
       render: (_: any, r: any) => r.is_public ? <Tag color="gold">公户</Tag> : '',

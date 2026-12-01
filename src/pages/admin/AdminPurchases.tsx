@@ -148,11 +148,11 @@ export default function AdminPurchases() {
     const custMap = new Map(customers.map(c => [c.id, c]));
     const spMap = new Map(salespersons.map(s => [s.id, s.name]));
 
-    // 当月流水：涉及采购/换汇的（与采购单创建时间无关）
+    // 当月流水：业务类型是采购/换汇的（与采购单创建时间无关；买美金这类不算）
     const month = filterMonth || dayjs().format('YYYY-MM');
     const { data: monthTxs } = await supabase.from('transactions').select(`
       *, from_acc:from_account_id(name), to_acc:to_account_id(name)
-    `).or('business_type.in.(purchase,exchange),type.eq.exchange')
+    `).in('business_type', ['purchase', 'exchange'])
       .gte('transaction_date', `${month}-01`)
       .lte('transaction_date', `${month}-31`)
       .eq('is_deleted', false)
@@ -165,7 +165,7 @@ export default function AdminPurchases() {
       const fromAcc = t.from_acc?.name || '';
       const toAcc = t.to_acc?.name || '';
       const isPublic = fromAcc === '公账' || toAcc === '公账';
-      const isExchange = t.type === 'exchange' || t.business_type === 'exchange';
+      const isExchange = t.business_type === 'exchange';
       if (isExchange) {
         exchRows.push({ ...t, from_acc_name: fromAcc, to_acc_name: toAcc, is_public: isPublic });
         return;
@@ -205,8 +205,9 @@ export default function AdminPurchases() {
       }
     });
 
-    // 匹配不上的采购数据：无任何关联流水的采购单，排在对应业务员流水下面
-    purchases.filter(p => !(linkedMap.get(p.id) || []).length).forEach(p => {
+    // 匹配不上的采购数据：无任何关联流水的采购单，只有当该客户当月有流水时，才排在其流水下面
+    const monthCustIds = new Set(flowRows.map(r => r.customer_id).filter(Boolean));
+    purchases.filter(p => !(linkedMap.get(p.id) || []).length && monthCustIds.has(p.customer_id)).forEach(p => {
       const cust = custMap.get(p.customer_id);
       flowRows.push({
         _rowKind: 'purchase',

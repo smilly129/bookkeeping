@@ -100,13 +100,13 @@ export default function AdminPurchases() {
   // 弹窗
   const [modalOpen, setModalOpen] = useState(false);
   const [editingRow, setEditingRow] = useState<PurchaseSummary | null>(null);
-  const [form, setForm] = useState({ customer_id: '', customer_code: '', currency: 'RMB', quoted_price: '', actual_cost: '', customer_deposit: '', status: 'in_progress', notes: '' });
+  const [form, setForm] = useState({ customer_id: '', customer_code: '', currency: 'RMB', quoted_price: '', actual_cost: '', customer_deposit: '', status: 'in_progress', notes: '', biz_month: '' });
 
   // 批量添加
   const [batchOpen, setBatchOpen] = useState(false);
   const [batchLoading, setBatchLoading] = useState(false);
   const [matchLoading, setMatchLoading] = useState(false);
-  const [batchForm, setBatchForm] = useState({ spId: '', currency: 'RMB', status: 'in_progress', text: '' });
+  const [batchForm, setBatchForm] = useState({ spId: '', currency: 'RMB', status: 'in_progress', bizMonth: '', text: '' });
   const [batchPreview, setBatchPreview] = useState<{ line: number; code: string; quoted: number | null; actual: number | null; error?: string; isNew: boolean }[]>([]);
 
   useEffect(() => {
@@ -155,7 +155,8 @@ export default function AdminPurchases() {
       if (filterCust) rows = rows.filter(r => r.customer_id === filterCust);
       if (filterStatus) rows = rows.filter(r => r.status === filterStatus);
       if (filterMonth) rows = rows.filter(r => {
-        // 优先用关联流水的打款日期，没有则用创建日期
+        // 归属月份: 手动指定 > 关联流水的打款日期 > 创建日期
+        if ((r as any).biz_month) return (r as any).biz_month === filterMonth;
         const dates = txDatesMap.get(r.id);
         if (dates && dates.length > 0) return dates.some(d => (d || '').startsWith(filterMonth));
         return (r.created_at || '').startsWith(filterMonth);
@@ -220,6 +221,8 @@ export default function AdminPurchases() {
     }
     let filteredCombined = combined;
     if (filterMonth) filteredCombined = filteredCombined.filter(r => {
+      // 归属月份: 手动指定 > 打款日期 > 创建日期
+      if (r.biz_month) return r.biz_month === filterMonth;
       if (r.tx_date) return (r.tx_date || '').startsWith(filterMonth);
       return (r.created_at || '').startsWith(filterMonth);
     });
@@ -232,7 +235,7 @@ export default function AdminPurchases() {
 
   const openAdd = () => {
     setEditingRow(null);
-    setForm({ customer_id: '', customer_code: '', currency: 'RMB', quoted_price: '', actual_cost: '', customer_deposit: '', status: 'in_progress', notes: '' });
+    setForm({ customer_id: '', customer_code: '', currency: 'RMB', quoted_price: '', actual_cost: '', customer_deposit: '', status: 'in_progress', notes: '', biz_month: '' });
     setModalOpen(true);
   };
 
@@ -247,6 +250,7 @@ export default function AdminPurchases() {
       customer_deposit: r.customer_deposit != null ? String(r.customer_deposit) : '',
       status: r.status,
       notes: r.notes || '',
+      biz_month: r.biz_month || '',
     });
     setModalOpen(true);
   };
@@ -333,6 +337,7 @@ export default function AdminPurchases() {
       customer_deposit: form.customer_deposit ? parseFloat(form.customer_deposit) : 0,
       status: form.status,
       notes: form.notes || null,
+      biz_month: form.biz_month || null,
       user_id: users[0]?.id || '',
     };
     const quotedPrice = payload.quoted_price || 0;
@@ -423,6 +428,7 @@ export default function AdminPurchases() {
           actual_cost: r.actual,
           customer_deposit: 0,
           status: batchForm.status,
+          biz_month: batchForm.bizMonth || null,
           user_id: users[0]?.id || '',
         }).select('id').single();
         if (insertErr) { errors.push(`第${r.line}行 ${r.code}: ${insertErr.message}`); continue; }
@@ -439,7 +445,7 @@ export default function AdminPurchases() {
       (errors.length ? `；失败 ${errors.length} 行：${errors.join('；')}` : ''));
     setBatchLoading(false);
     setBatchOpen(false);
-    setBatchForm({ spId: '', currency: 'RMB', status: 'in_progress', text: '' });
+    setBatchForm({ spId: '', currency: 'RMB', status: 'in_progress', bizMonth: '', text: '' });
     setBatchPreview([]);
     loadLookups();
     loadData();
@@ -575,7 +581,7 @@ export default function AdminPurchases() {
         <Space>
           <Button type="primary" icon={<PlusOutlined />} onClick={openAdd}>新增采购</Button>
           <Button icon={<PlusOutlined />} onClick={() => {
-            setBatchForm({ spId: salespersons[0]?.id || '', currency: 'RMB', status: 'in_progress', text: '' });
+            setBatchForm({ spId: salespersons[0]?.id || '', currency: 'RMB', status: 'in_progress', bizMonth: '', text: '' });
             setBatchPreview([]);
             setBatchOpen(true);
           }}>批量添加</Button>
@@ -619,6 +625,22 @@ export default function AdminPurchases() {
       <Table
         columns={[
           { title: '客户代号', dataIndex: 'customer_code', key: 'c', width: 100, render: (c: string) => <Tag color="blue">{c}</Tag> },
+          {
+            title: '归属月份', key: 'bm', width: 120,
+            render: (_: any, r: any) => r._showPrice ? (
+              <DatePicker
+                picker="month" size="small" allowClear
+                value={r.biz_month ? dayjs(r.biz_month) : undefined}
+                placeholder={r.tx_date ? r.tx_date.slice(0, 7) : (r.created_at || '').slice(0, 7)}
+                style={{ width: 112 }}
+                onChange={async (d) => {
+                  await supabase.from('purchases').update({ biz_month: d ? d.format('YYYY-MM') : null, updated_at: new Date().toISOString() }).eq('id', r.id);
+                  message.success(d ? '已设置归属月份' : '已恢复自动');
+                  loadData();
+                }}
+              />
+            ) : '',
+          },
           { title: '日期', dataIndex: 'tx_date', key: 'd', width: 100, render: (v: string) => v || '—' },
           {
             title: '收/付', key: 'io', width: 55,
@@ -829,6 +851,15 @@ export default function AdminPurchases() {
               options={PURCHASE_STATUSES.map(s => ({ label: s.label, value: s.value }))}
             />
           </Form.Item>
+          <Form.Item label="归属月份">
+            <DatePicker
+              picker="month" allowClear
+              value={form.biz_month ? dayjs(form.biz_month) : undefined}
+              onChange={(d) => setForm({ ...form, biz_month: d ? d.format('YYYY-MM') : '' })}
+              placeholder="自动（按打款日期）"
+              style={{ width: 200 }}
+            />
+          </Form.Item>
           <Form.Item label="备注">
             <Input.TextArea value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} rows={2} />
           </Form.Item>
@@ -873,6 +904,13 @@ export default function AdminPurchases() {
           <Select style={{ width: 110 }} value={batchForm.status}
             onChange={(v) => setBatchForm({ ...batchForm, status: v })}
             options={PURCHASE_STATUSES.map(s => ({ label: s.label, value: s.value }))}
+          />
+          <DatePicker
+            picker="month" allowClear
+            value={batchForm.bizMonth ? dayjs(batchForm.bizMonth) : undefined}
+            onChange={(d) => setBatchForm({ ...batchForm, bizMonth: d ? d.format('YYYY-MM') : '' })}
+            placeholder="归属月份(自动)"
+            style={{ width: 140 }}
           />
         </Space>
         <Input.TextArea

@@ -150,6 +150,7 @@ export interface Purchase {
   customer_deposit?: number;
   status: 'in_progress' | 'completed';
   notes?: string;
+  biz_month?: string;
   created_at: string;
   updated_at?: string;
 }

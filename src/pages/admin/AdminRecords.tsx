@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
 import {
-  Table, Button, Input, Select, DatePicker, Space, Tag, Modal,
+  Table, Button, Input, Select, DatePicker, TimePicker, Space, Tag, Modal,
   Form, InputNumber, message, Popconfirm, Image, Collapse,
 } from 'antd';
 import { SearchOutlined, ExportOutlined, DeleteOutlined, EditOutlined, PlusOutlined, DownOutlined, TagOutlined } from '@ant-design/icons';
@@ -65,6 +65,7 @@ export default function AdminRecords() {
     from_currency: '', to_currency: '', from_amount: '', to_amount: '', exchange_rate: '',
     from_account_id: '', to_account_id: '',
     transaction_date: dayjs(),
+    transaction_time: null as string | null,
     notes: '',
     // 业务字段
     customer_id: '', business_type: '', purchase_id: '',
@@ -88,6 +89,7 @@ export default function AdminRecords() {
     const base: any = {
       user_id: r.user_id,
       transaction_date: dayjs(r.transaction_date).format('YYYY-MM-DD'),
+      transaction_time: r.transaction_time || null,
       notes: r.notes || null,
     };
     // 业务字段（可选）
@@ -102,7 +104,7 @@ export default function AdminRecords() {
         } else {
           const { data: newCust } = await supabase.from('customers').insert({
             code: custCode,
-            salesperson_id: r.user_id || null,
+            salesperson_id: findSpByCode(custCode)?.id || salespersons[0]?.id || null,
           }).select('id').single();
           if (newCust) {
             custId = newCust.id;
@@ -175,7 +177,7 @@ export default function AdminRecords() {
     if (error) { message.error('添加失败: ' + error.message); return; }
     message.success('已添加');
     setAddModalOpen(false);
-    setNewRecord({ user_id: '', type: 'expense', direction: '', currency: '', amount: '', from_currency: '', to_currency: '', from_amount: '', to_amount: '', exchange_rate: '', from_account_id: '', to_account_id: '', transaction_date: dayjs(), notes: '', customer_id: '', business_type: '', purchase_id: '', customer_code: '' });
+    setNewRecord({ user_id: '', type: 'expense', direction: '', currency: '', amount: '', from_currency: '', to_currency: '', from_amount: '', to_amount: '', exchange_rate: '', from_account_id: '', to_account_id: '', transaction_date: dayjs(), transaction_time: null, notes: '', customer_id: '', business_type: '', purchase_id: '', customer_code: '' });
     loadData();
   };
 
@@ -352,6 +354,7 @@ export default function AdminRecords() {
       to_account_id: editingRow.to_account_id,
       notes: editingRow.notes,
       transaction_date: editingRow.transaction_date,
+      transaction_time: (editingRow as any).transaction_time || null,
       updated_at: new Date().toISOString(),
       // 业务字段（总是写入，不管之前有没有）
       customer_id: custId || null,
@@ -447,6 +450,12 @@ export default function AdminRecords() {
     return accName;
   };
 
+  // 按客户代号前缀匹配业务员（业务代号，如 LXD / ZQ,HZQ）
+  const findSpByCode = (code: string) => {
+    const c = (code || '').toUpperCase();
+    return salespersons.find(sp => (sp.codes || '').split(/[,，\s]+/).filter(Boolean).some(k => c.startsWith(k.toUpperCase()))) || null;
+  };
+
   // 命名清关公司: 备注写「付超光速」也算清关支出
   const NAMED_CUSTOMS = ['超光速', 'A177'];
   const isCustomsNote = (note: string): boolean =>
@@ -465,7 +474,8 @@ export default function AdminRecords() {
     `).eq('is_deleted', false)
       .gte('transaction_date', monthStart)
       .lte('transaction_date', monthEnd)
-      .order('transaction_date', { ascending: true });
+      .order('transaction_date', { ascending: true })
+      .order('transaction_time', { ascending: true });
 
     if (!txs || txs.length === 0) { message.warning('该月暂无流水'); return; }
 
@@ -1035,6 +1045,12 @@ export default function AdminRecords() {
 
     days.forEach(day => {
       const dayTxs = allTxs.filter(t => (t.transaction_date || '').slice(0, 10) === day);
+      // 当天内按时间(时分)排序，没有时间的排后面
+      dayTxs.sort((a, b) => {
+        const ta = a.transaction_time || '', tb = b.transaction_time || '';
+        if (ta !== tb) return ta < tb ? -1 : 1;
+        return (a.created_at || '') < (b.created_at || '') ? -1 : 1;
+      });
 
       // ---------- 现金总结 ----------
       cashRows.push({ t: 'date', vals: [dateLabel(day), '', '', ''], day });
@@ -1125,6 +1141,8 @@ export default function AdminRecords() {
       cardRows.push({ t: 'blank', vals: [] });
       cardRows.push({ t: 'header', vals: ['', ...cardCols] });
       cardRows.push({ t: 'open', vals: ['原存', ...cardCols.map(n => cardBal.get(n) || '')] });
+      const dayInc = new Map<string, number>();
+      const dayExp = new Map<string, number>();
       dayTxs.forEach(t => {
         const fromName = accName(t.from_account_id);
         const toName = accName(t.to_account_id);
@@ -1139,10 +1157,17 @@ export default function AdminRecords() {
         cardRows.push({ t: 'data', vals });
         cardCols.forEach((n, i) => {
           const v = vals[i + 1];
-          if (typeof v === 'number' && v !== 0) cardBal.set(n, (cardBal.get(n) || 0) + v);
+          if (typeof v === 'number' && v !== 0) {
+            cardBal.set(n, (cardBal.get(n) || 0) + v);
+            if (v > 0) dayInc.set(n, (dayInc.get(n) || 0) + v);
+            else dayExp.set(n, (dayExp.get(n) || 0) - v);
+          }
         });
       });
       cardRows.push({ t: 'total', vals: [`${Number(day.slice(5, 7))}月${Number(day.slice(8, 10))}日合计`, ...cardCols.map(n => cardBal.get(n) || 0)] });
+      // 当天每卡收入/支出合计（两行，表格方式分列）
+      cardRows.push({ t: 'subtotal', vals: ['收入合计', ...cardCols.map(n => dayInc.get(n) || '')] });
+      cardRows.push({ t: 'subtotal', vals: ['支出合计', ...cardCols.map(n => dayExp.get(n) || '')] });
       cardRows.push({ t: 'blank', vals: [] });
     });
 
@@ -1167,7 +1192,7 @@ export default function AdminRecords() {
           } else if (r.t === 'header') {
             cell.font = { bold: true, size: 14 };
             cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFD9D9D9' } };
-          } else if (r.t === 'open' || r.t === 'total') {
+          } else if (r.t === 'open' || r.t === 'total' || r.t === 'subtotal') {
             cell.font = { bold: true, size: 14 };
             cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFF2CC' } };
           } else {
@@ -1226,7 +1251,7 @@ export default function AdminRecords() {
     // 客户不存在则自动创建
     let custId = r.customerId;
     if (r.customerCode && !custId) {
-      const spId = salespersons[0]?.id || ''; // 默认关联第一个业务员
+      const spId = findSpByCode(r.customerCode)?.id || salespersons[0]?.id || ''; // 代号前缀自动归属业务员
       const { data: newCust, error: custErr } = await supabase.from('customers').insert({
         code: r.customerCode,
         salesperson_id: spId || null,
@@ -1244,6 +1269,7 @@ export default function AdminRecords() {
       user_id: users[0].id,
       type: r.type,
       transaction_date: r.transaction_date,
+      transaction_time: r.transaction_time || null,
       currency: r.currency,
       amount: r.amount,
       notes: r.notes || null,
@@ -1269,6 +1295,7 @@ export default function AdminRecords() {
       message.error('录入失败: ' + error.message);
     } else {
       let msg = `✅ 已录入: ${r.type === 'income' ? '收款' : '付款'} ${r.amount.toLocaleString()} ${r.currency}`;
+      if (r.transaction_time) msg += ` ${r.transaction_time}`;
       if (r.customerCode) msg += ` 客户${r.customerCode}${!r.customerId ? '（已自动创建）' : ''}`;
       if (r.accountName) msg += ` → ${r.accountName}`;
       if (r.exchange_rate) msg += ` 汇率${r.exchange_rate}`;
@@ -1429,7 +1456,7 @@ export default function AdminRecords() {
           {/* 解析预览 */}
           {quickResult && quickInputText.trim() && (
             <div style={{ fontSize: 13, color: '#555', flex: 1 }}>
-              <span>📅 {quickResult.transaction_date}</span>
+              <span>📅 {quickResult.transaction_date}{quickResult.transaction_time ? ` ${quickResult.transaction_time}` : ''}</span>
               <span style={{ marginLeft: 12, color: quickResult.type === 'income' ? '#52c41a' : '#ff4d4f' }}>
                 {quickResult.type === 'income' ? '💰收款' : '💸付款'}
               </span>
@@ -1560,14 +1587,23 @@ export default function AdminRecords() {
               </Form.Item>
             </Space>
             <Form.Item label="交易日期">
-              <DatePicker
-                value={editingRow.transaction_date ? dayjs(editingRow.transaction_date) : undefined}
-                onChange={(date) => {
-                  if (date) {
-                    setEditingRow({ ...editingRow, transaction_date: dayjs(date).format('YYYY-MM-DD') });
-                  }
-                }}
-              />
+              <Space>
+                <DatePicker
+                  value={editingRow.transaction_date ? dayjs(editingRow.transaction_date) : undefined}
+                  onChange={(date) => {
+                    if (date) {
+                      setEditingRow({ ...editingRow, transaction_date: dayjs(date).format('YYYY-MM-DD') });
+                    }
+                  }}
+                />
+                <TimePicker
+                  format="HH:mm"
+                  placeholder="时间(可选)"
+                  value={(editingRow as any).transaction_time ? dayjs((editingRow as any).transaction_time, 'HH:mm') : undefined}
+                  onChange={(time) => setEditingRow({ ...editingRow, transaction_time: time ? time.format('HH:mm') : null } as any)}
+                  allowClear
+                />
+              </Space>
             </Form.Item>
             <Form.Item label="备注">
               <Input.TextArea value={editingRow.notes || ''} onChange={(e) => setEditingRow({ ...editingRow, notes: e.target.value })} rows={2} />
@@ -1783,10 +1819,19 @@ export default function AdminRecords() {
           })()}
 
           <Form.Item label="交易日期">
-            <DatePicker
-              value={newRecord.transaction_date}
-              onChange={(date) => { if (date) setNewRecord({ ...newRecord, transaction_date: date }); }}
-            />
+            <Space>
+              <DatePicker
+                value={newRecord.transaction_date}
+                onChange={(date) => { if (date) setNewRecord({ ...newRecord, transaction_date: date }); }}
+              />
+              <TimePicker
+                format="HH:mm"
+                placeholder="时间(可选)"
+                value={newRecord.transaction_time ? dayjs(newRecord.transaction_time, 'HH:mm') : undefined}
+                onChange={(time) => setNewRecord({ ...newRecord, transaction_time: time ? time.format('HH:mm') : null })}
+                allowClear
+              />
+            </Space>
           </Form.Item>
 
           {/* 业务信息（折叠区域） */}

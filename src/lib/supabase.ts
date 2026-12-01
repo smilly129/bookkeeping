@@ -52,6 +52,7 @@ export interface Transaction {
   image_url?: string;
   notes?: string;
   transaction_date: string;
+  transaction_time?: string;
   created_at: string;
   updated_at?: string;
   updated_by?: string;
@@ -127,6 +128,7 @@ export interface Salesperson {
   name: string;
   phone?: string;
   notes?: string;
+  codes?: string;
   created_at: string;
 }
 

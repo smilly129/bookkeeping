@@ -5,6 +5,7 @@ import {
 import { PlusOutlined, EditOutlined, DeleteOutlined, ExportOutlined } from '@ant-design/icons';
 import { supabase, type Customer, type Salesperson, type PurchaseSummary, CURRENCIES, PURCHASE_STATUSES } from '../../lib/supabase';
 import dayjs from 'dayjs';
+import ExcelJS from 'exceljs';
 
 // 采购单展开行：显示关联流水
 function LinkedTransactions({ purchaseId, customerId }: { purchaseId: string; customerId: string }) {
@@ -95,7 +96,8 @@ export default function AdminPurchases() {
   const [salespersons, setSalespersons] = useState<Salesperson[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [custBySp, setCustBySp] = useState<Customer[]>([]);
-  const [purchaseTxs, setPurchaseTxs] = useState<any[]>([]);
+  const [exchangeRows, setExchangeRows] = useState<any[]>([]);
+  const [exportRows, setExportRows] = useState<any[]>([]); // 当月全部（未按业务员/客户筛选），导出用
 
   // 弹窗
   const [modalOpen, setModalOpen] = useState(false);
@@ -130,105 +132,135 @@ export default function AdminPurchases() {
 
   const loadData = async () => {
     setLoading(true);
-    const { data: raw } = await supabase.from('purchase_summary').select('*').order('created_at', { ascending: false });
-
-    // 提前加载关联流水，用于按打款日期筛选
-    const purchaseIds = (raw as PurchaseSummary[] || []).map(p => p.id);
-    let allLinked: any[] = [];
-    if (purchaseIds.length > 0) {
-      const { data } = await supabase.from('transactions')
-        .select('id, transaction_date, currency, amount, exchange_rate, theoretical_cost, purchase_id, type')
-        .in('purchase_id', purchaseIds).eq('is_deleted', false)
-        .order('transaction_date', { ascending: false });
-      allLinked = data || [];
-    }
-    // 每个采购单的关联流水日期集合
-    const txDatesMap = new Map<string, string[]>();
-    allLinked.forEach(t => {
-      if (!txDatesMap.has(t.purchase_id)) txDatesMap.set(t.purchase_id, []);
-      txDatesMap.get(t.purchase_id)!.push(t.transaction_date);
-    });
-
-    if (raw) {
-      let rows = raw as PurchaseSummary[];
-      if (filterSp) rows = rows.filter(r => r.salesperson_id === filterSp);
-      if (filterCust) rows = rows.filter(r => r.customer_id === filterCust);
-      if (filterStatus) rows = rows.filter(r => r.status === filterStatus);
-      if (filterMonth) rows = rows.filter(r => {
-        // 归属月份: 手动指定 > 关联流水的打款日期 > 创建日期
-        if ((r as any).biz_month) return (r as any).biz_month === filterMonth;
-        const dates = txDatesMap.get(r.id);
-        if (dates && dates.length > 0) return dates.some(d => (d || '').startsWith(filterMonth));
-        return (r.created_at || '').startsWith(filterMonth);
-      });
-
-      // 同客户存款池：按日期先后自动抵扣后续采购单
-      const custGroups = new Map<string, PurchaseSummary[]>();
-      rows.forEach(r => {
-        if (!custGroups.has(r.customer_id)) custGroups.set(r.customer_id, []);
-        custGroups.get(r.customer_id)!.push(r);
-      });
-
-      custGroups.forEach((purchases) => {
-        purchases.sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
-        let depositPool = 0;
-        purchases.forEach(p => {
-          depositPool += (p.customer_deposit || 0);
-          // 用存款池抵扣当前采购单的 shortfall
-          if (depositPool > 0 && (p as any).shortfall > 0) {
-            const used = Math.min(depositPool, (p as any).shortfall);
-            (p as any).shortfall = Math.max(0, (p as any).shortfall - used);
-            depositPool -= used;
-            (p as any)._deposit_applied = used;
-          }
-        });
-      });
-
-      setData(rows);
-    }
-
-    // 加载采购流水（数据表格中标记为采购的 transactions）
-    let txQuery = supabase.from('transactions').select(`
-      id, transaction_date, customer_id, currency, amount, notes, type, theoretical_cost, business_type, purchase_id
-    `).not('customer_id', 'is', null).eq('is_deleted', false).order('transaction_date', { ascending: false }).limit(200);
-    if (filterCust) txQuery = txQuery.eq('customer_id', filterCust);
-    const { data: txs } = await txQuery;
-    if (txs) setPurchaseTxs(txs);
-
-    // 合并采购单 + 流水：一行 = 采购单 + 一笔关联流水
-    const linkedMap = new Map<string, any[]>();
-    allLinked.forEach(t => {
+    // 全部采购单 + 全部已关联流水（用于判断采购单是否已有流水）
+    const [{ data: raw }, { data: allLinked }] = await Promise.all([
+      supabase.from('purchase_summary').select('*'),
+      supabase.from('transactions').select('id, transaction_date, purchase_id').not('purchase_id', 'is', null).eq('is_deleted', false),
+    ]);
+    const purchases = (raw || []) as PurchaseSummary[];
+    setData(purchases);
+    const linkedMap = new Map<string, string[]>();
+    (allLinked || []).forEach((t: any) => {
       if (!linkedMap.has(t.purchase_id)) linkedMap.set(t.purchase_id, []);
-      linkedMap.get(t.purchase_id)!.push(t);
+      linkedMap.get(t.purchase_id)!.push(t.transaction_date);
+    });
+    const purchaseMap = new Map(purchases.map(p => [p.id, p]));
+    const custMap = new Map(customers.map(c => [c.id, c]));
+    const spMap = new Map(salespersons.map(s => [s.id, s.name]));
+
+    // 当月流水：涉及采购/换汇的（与采购单创建时间无关）
+    const month = filterMonth || dayjs().format('YYYY-MM');
+    const { data: monthTxs } = await supabase.from('transactions').select(`
+      *, from_acc:from_account_id(name), to_acc:to_account_id(name)
+    `).or('business_type.in.(purchase,exchange),type.eq.exchange')
+      .gte('transaction_date', `${month}-01`)
+      .lte('transaction_date', `${month}-31`)
+      .eq('is_deleted', false)
+      .order('transaction_date', { ascending: true })
+      .order('transaction_time', { ascending: true });
+
+    const flowRows: any[] = [];
+    const exchRows: any[] = [];
+    (monthTxs || []).forEach((t: any) => {
+      const fromAcc = t.from_acc?.name || '';
+      const toAcc = t.to_acc?.name || '';
+      const isPublic = fromAcc === '公账' || toAcc === '公账';
+      const isExchange = t.type === 'exchange' || t.business_type === 'exchange';
+      if (isExchange) {
+        exchRows.push({ ...t, from_acc_name: fromAcc, to_acc_name: toAcc, is_public: isPublic });
+        return;
+      }
+      const cust = t.customer_id ? custMap.get(t.customer_id) : undefined;
+      flowRows.push({
+        _rowKind: 'flow',
+        tx_id: t.id,
+        tx_date: t.transaction_date,
+        tx_time: t.transaction_time || '',
+        customer_id: t.customer_id || '',
+        customer_code: cust?.code || '—',
+        salesperson_id: cust?.salesperson_id || '',
+        salesperson_name: spMap.get(cust?.salesperson_id || '') || '—',
+        currency: t.currency, amount: t.amount, exchange_rate: t.exchange_rate,
+        theoretical_cost: t.theoretical_cost, notes: t.notes || '',
+        is_public: isPublic,
+        purchase_id: t.purchase_id || '',
+        quoted_price: undefined, actual_cost: undefined, profit: undefined,
+        shortfall: undefined, status: undefined, customer_deposit: undefined,
+        _showPrice: false,
+        _purchase: t.purchase_id ? (purchaseMap.get(t.purchase_id) || null) : null,
+      });
     });
 
-    const combined: any[] = [];
-    for (const p of (raw as PurchaseSummary[] || [])) {
-      const linked = linkedMap.get(p.id) || [];
-      if (linked.length > 0) {
-        linked.forEach((t, i) => {
-          combined.push({
-            ...p,
-            tx_date: t.transaction_date, tx_currency: t.currency, tx_amount: t.amount,
-            tx_rate: t.exchange_rate, tx_cost: t.theoretical_cost,
-            _txType: t.type,
-            _showPrice: i === 0,  // 只有第一行显示报价/利润
-          });
-        });
-      } else {
-        combined.push({ ...p, tx_date: '', tx_currency: '', tx_amount: null, tx_rate: null, tx_cost: null, _txType: '', _showPrice: true });
+    // 匹配上的：采购数据并进流水同一行（每个采购单只在第一行显示报价/利润）
+    const purchaseSeen = new Set<string>();
+    flowRows.forEach(r => {
+      const p = r._purchase;
+      if (!p) return;
+      if (!purchaseSeen.has(p.id)) {
+        purchaseSeen.add(p.id);
+        r._showPrice = true;
+        r.quoted_price = p.quoted_price; r.actual_cost = p.actual_cost;
+        r.profit = p.profit; r.shortfall = p.shortfall;
+        r.status = p.status; r.customer_deposit = p.customer_deposit;
       }
-    }
-    let filteredCombined = combined;
-    if (filterMonth) filteredCombined = filteredCombined.filter(r => {
-      // 归属月份: 手动指定 > 打款日期 > 创建日期
-      if (r.biz_month) return r.biz_month === filterMonth;
-      if (r.tx_date) return (r.tx_date || '').startsWith(filterMonth);
-      return (r.created_at || '').startsWith(filterMonth);
     });
-    if (filterCust) filteredCombined = filteredCombined.filter(r => r.customer_id === filterCust);
-    else if (filterSp) filteredCombined = filteredCombined.filter(r => r.salesperson_id === filterSp);
-    setCombinedRows(filteredCombined);
+
+    // 匹配不上的采购数据：无任何关联流水的采购单，排在对应业务员流水下面
+    purchases.filter(p => !(linkedMap.get(p.id) || []).length).forEach(p => {
+      const cust = custMap.get(p.customer_id);
+      flowRows.push({
+        _rowKind: 'purchase',
+        tx_id: '', tx_date: '', tx_time: '',
+        customer_id: p.customer_id,
+        customer_code: cust?.code || '—',
+        salesperson_id: p.salesperson_id,
+        salesperson_name: spMap.get(p.salesperson_id) || '—',
+        currency: '', amount: null, exchange_rate: null, theoretical_cost: null,
+        notes: p.notes || '',
+        is_public: false,
+        purchase_id: p.id,
+        quoted_price: p.quoted_price, actual_cost: p.actual_cost, profit: p.profit,
+        shortfall: p.shortfall, status: p.status, customer_deposit: p.customer_deposit,
+        _showPrice: true,
+        _purchase: p,
+      });
+    });
+
+    // 排序：业务员 → 客户(按首笔流水时间) → 流水时间；采购数据行排在该客户流水下面
+    const firstFlow = new Map<string, string>();
+    flowRows.forEach(r => {
+      if (!r.tx_date) return;
+      const key = r.customer_id;
+      const cur = r.tx_date + ' ' + r.tx_time;
+      if (!firstFlow.has(key) || cur < firstFlow.get(key)!) firstFlow.set(key, cur);
+    });
+    flowRows.sort((a, b) => {
+      if (a.salesperson_id !== b.salesperson_id) {
+        return (spMap.get(a.salesperson_id) || '').localeCompare(spMap.get(b.salesperson_id) || '');
+      }
+      if (a.customer_id !== b.customer_id) {
+        const fa = firstFlow.get(a.customer_id) || '9999';
+        const fb = firstFlow.get(b.customer_id) || '9999';
+        if (fa !== fb) return fa < fb ? -1 : 1;
+        return (a.customer_code || '').localeCompare(b.customer_code || '');
+      }
+      if (a._rowKind !== b._rowKind) return a._rowKind === 'flow' ? -1 : 1;
+      if (a.tx_date !== b.tx_date) return a.tx_date < b.tx_date ? -1 : 1;
+      if (a.tx_time !== b.tx_time) return a.tx_time < b.tx_time ? -1 : 1;
+      return (a.notes || '').localeCompare(b.notes || '');
+    });
+
+    setExportRows(flowRows);
+    setExchangeRows(exchRows);
+
+    // 筛选（业务员/客户/状态）
+    let filtered = flowRows;
+    if (filterSp) filtered = filtered.filter(r => r.salesperson_id === filterSp);
+    if (filterCust) filtered = filtered.filter(r => r.customer_id === filterCust);
+    if (filterStatus) filtered = filtered.filter(r => r._rowKind === 'purchase'
+      ? (r.status || '') === filterStatus
+      : (r.status ? r.status === filterStatus : filterStatus === 'in_progress'));
+    setCombinedRows(filtered);
 
     setLoading(false);
   };
@@ -475,97 +507,265 @@ export default function AdminPurchases() {
     loadData();
   };
 
-  const handleExport = () => {
-    const tHeaders = ['客户代号', '打款日期', '币种', '金额', '汇率', '理论成本', '报价', '实际支出', '利润', '状态'];
-    const tRows = combinedRows.map(r => [
-      r.customer_code, r.tx_date || '未打款', r.tx_currency || '', r.tx_amount || '',
-      r.tx_rate || '', r.tx_cost || '', r.quoted_price || '', r.actual_cost || '',
-      r.profit || '', r.tx_date && r.shortfall <= 1 ? '已匹配' : r.shortfall > 1 ? `待补${r.shortfall}` : '未打款',
-    ]);
-
-    // 未关联流水
-    const unlinked = purchaseTxs.filter((t: any) => !t.purchase_id);
-    const uHeaders = ['', '--- 未关联流水 ---', '', '', '', '', '', '', '', ''];
-    const uSubHeaders = ['客户', '日期', '币种', '金额', '理论成本', '业务类型', '备注', '', '', ''];
-    const uRows = unlinked.map((t: any) => {
-      const c = customers.find(x => x.id === t.customer_id);
-      return [c?.code || '', t.transaction_date, t.currency, t.amount, t.theoretical_cost || '', t.business_type || '', t.notes || '', '', '', ''];
+  const handleExport = async () => {
+    // 按业务员分块：块内按 客户代号→打款时间
+    const groups: { spName: string; rows: any[] }[] = [];
+    exportRows.forEach(r => {
+      let g = groups.find(x => x.spName === r.salesperson_name);
+      if (!g) { g = { spName: r.salesperson_name, rows: [] }; groups.push(g); }
+      g.rows.push(r);
     });
 
-    const lines = [tHeaders, ...tRows.map(r => r.map(c => `"${c ?? ''}"`).join(','))];
-    if (uRows.length > 0) {
-      lines.push(uHeaders.map(c => `"${c ?? ''}"`).join(','));
-      lines.push(uSubHeaders.map(c => `"${c ?? ''}"`).join(','));
-      lines.push(...uRows.map(r => r.map(c => `"${c ?? ''}"`).join(',')));
+    const wb = new ExcelJS.Workbook();
+    const thin: any = { style: 'thin', color: { argb: 'FFBFBFBF' } };
+    const borderAll = { top: thin, bottom: thin, left: thin, right: thin };
+    const fmtNum = (v: number | null | undefined) => v == null ? '' : Math.round(v * 100) / 100;
+
+    // ===== Sheet1 采购汇总 =====
+    const ws1 = wb.addWorksheet('采购汇总');
+    ws1.addRow(['业务员', '客户代号', '日期', '时间', '币种', '金额', '理论成本', '报价', '实际支出', '利润', '状态', '备注', '公户']);
+    let r1 = 1;
+    const totals = { cost: 0, quoted: 0, actual: 0, profit: 0 };
+    groups.forEach(g => {
+      // 业务员标题行
+      const spIdx = ++r1;
+      ws1.addRow([`业务员：${g.spName}`, '', '', '', '', '', '', '', '', '', '', '', '']);
+      ws1.mergeCells(spIdx, 1, spIdx, 13);
+      // 客户分组
+      let custKey = '';
+      let cust = { cost: 0, quoted: 0, actual: 0, profit: 0, count: 0 };
+      const sp = { cost: 0, quoted: 0, actual: 0, profit: 0 };
+      const flushCust = () => {
+        if (cust.count === 0) return;
+        const idx = ++r1;
+        ws1.addRow([`  客户小计：${custKey}`, '', '', '', '', '', fmtNum(cust.cost), fmtNum(cust.quoted), fmtNum(cust.actual), fmtNum(cust.profit), `${cust.count}笔`, '', '']);
+        sp.cost += cust.cost; sp.quoted += cust.quoted; sp.actual += cust.actual; sp.profit += cust.profit;
+        cust = { cost: 0, quoted: 0, actual: 0, profit: 0, count: 0 };
+      };
+      g.rows.forEach(r => {
+        if (r.customer_code !== custKey) { flushCust(); custKey = r.customer_code; }
+        r1++;
+        const status = r._rowKind === 'purchase'
+          ? (r.shortfall > 1 ? `待补${Math.round(r.shortfall * 100) / 100}` : '未打款')
+          : r._purchase ? (r.shortfall <= 1 ? '已匹配' : `待补${Math.round(r.shortfall * 100) / 100}`) : '未匹配';
+        ws1.addRow([
+          r.salesperson_name, r.customer_code, r.tx_date ? dayjs(r.tx_date).format('MM-DD') : '',
+          r.tx_time || '', r.currency || '', fmtNum(r.amount), fmtNum(r.theoretical_cost),
+          r._showPrice ? fmtNum(r.quoted_price) : '', r._showPrice ? fmtNum(r.actual_cost) : '',
+          r._showPrice ? fmtNum(r.profit) : '', status, r.notes || '', r.is_public ? '公户' : '',
+        ]);
+        cust.count++;
+        cust.cost += r.theoretical_cost || 0;
+        if (r._showPrice) { cust.quoted += r.quoted_price || 0; cust.actual += r.actual_cost || 0; cust.profit += r.profit || 0; }
+      });
+      flushCust();
+      const spIdx2 = ++r1;
+      ws1.addRow([`  业务员小计：${g.spName}`, '', '', '', '', '', fmtNum(sp.cost), fmtNum(sp.quoted), fmtNum(sp.actual), fmtNum(sp.profit), '', '', '']);
+      totals.cost += sp.cost; totals.quoted += sp.quoted; totals.actual += sp.actual; totals.profit += sp.profit;
+    });
+    const gtIdx = ++r1;
+    ws1.addRow(['全部合计', '', '', '', '', '', fmtNum(totals.cost), fmtNum(totals.quoted), fmtNum(totals.actual), fmtNum(totals.profit), '', '', '']);
+
+    // 样式
+    const styleSheet1 = () => {
+      ws1.getColumn(1).width = 18;
+      for (let c = 2; c <= 13; c++) ws1.getColumn(c).width = c <= 4 ? 10 : 12;
+      ws1.getColumn(12).width = 24;
+      for (let r = 1; r <= r1; r++) {
+        const row = ws1.getRow(r);
+        row.eachCell(cell => {
+          cell.border = borderAll;
+          cell.font = { size: 12 };
+          cell.alignment = { horizontal: 'center', vertical: 'middle' };
+        });
+        if (r === 1) {
+          row.eachCell(cell => {
+            cell.font = { bold: true, size: 12 };
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFD9D9D9' } };
+          });
+        }
+      }
+      const boldFill = (r: number) => {
+        const row = ws1.getRow(r);
+        row.eachCell(cell => {
+          cell.font = { bold: true, size: 12 };
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFF2CC' } };
+        });
+      };
+      // 业务员标题/小计/合计行加粗
+      for (let r = 2; r <= r1; r++) {
+        const v = ws1.getCell(r, 1).value;
+        if (typeof v === 'string' && (v.startsWith('业务员') || v.startsWith('  业务员小计') || v === '全部合计' || v.startsWith('  客户小计'))) {
+          if (v.startsWith('业务员：') || v.startsWith('  业务员小计') || v === '全部合计') boldFill(r);
+          else row_bold(r);
+        }
+      }
+      function row_bold(r: number) {
+        ws1.getRow(r).eachCell(cell => { cell.font = { bold: true, size: 12 }; });
+      }
+    };
+    styleSheet1();
+
+    // ===== Sheet2 换汇汇总 =====
+    const ws2 = wb.addWorksheet('换汇汇总');
+    ws2.addRow(['日期', '时间', '出账户', '入账户', '汇率', '出金额', '入金额', '理论成本', '备注', '公户']);
+    let usdTotal = 0, rubTotal = 0;
+    exchangeRows.forEach(t => {
+      const fromCur = t.from_currency || '';
+      const toCur = t.to_currency || '';
+      if (fromCur === 'RUB') rubTotal += (t.from_amount || 0);
+      if (toCur === 'USD') usdTotal += (t.to_amount || 0);
+      ws2.addRow([
+        dayjs(t.transaction_date).format('MM-DD'), t.transaction_time || '',
+        t.from_acc_name || '', t.to_acc_name || '', t.exchange_rate || '',
+        `${t.from_amount || ''}${fromCur}`, `${t.to_amount || ''}${toCur}`,
+        fmtNum(t.theoretical_cost), t.notes || '', t.is_public ? '公户' : '',
+      ]);
+    });
+    ws2.addRow(['合计', '', '', '', '', `${rubTotal}卢布`, `${usdTotal}美金`, '', '', '']);
+    for (let c = 1; c <= 10; c++) ws2.getColumn(c).width = c === 1 ? 8 : c >= 9 ? 22 : 14;
+    for (let r = 1; r <= ws2.rowCount; r++) {
+      const row = ws2.getRow(r);
+      row.eachCell(cell => {
+        cell.border = borderAll;
+        cell.font = { size: 12 };
+        cell.alignment = { horizontal: 'center', vertical: 'middle' };
+      });
+      if (r === 1) {
+        row.eachCell(cell => {
+          cell.font = { bold: true, size: 12 };
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFD9D9D9' } };
+        });
+      }
+      if (r === ws2.rowCount) {
+        row.eachCell(cell => {
+          cell.font = { bold: true, size: 12 };
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFF2CC' } };
+        });
+      }
     }
 
-    const csv = lines.join('\n');
-    const blob = new Blob(['﻿' + csv], { type: 'text/csv;charset=utf-8;' });
+    const buf = await wb.xlsx.writeBuffer();
+    const blob = new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = `采购总览_${dayjs().format('YYYYMMDD')}.csv`;
+    a.download = `采购管理_${filterMonth}_导出.xlsx`;
     a.click();
     message.success('导出成功');
   };
 
-  const columns = [
+  // 采购总览列：匹配的采购数据和流水同一行；匹配不上的采购数据单独一行
+  const overviewColumns = [
     {
       title: '客户代号', dataIndex: 'customer_code', key: 'customer', width: 110,
-      render: (c: string) => <Tag color="blue" style={{ fontWeight: 600 }}>{c}</Tag>,
+      render: (c: string, r: any) => r._rowKind === 'purchase'
+        ? <Tag color="orange" style={{ fontWeight: 600 }}>{c} 采购单</Tag>
+        : <Tag color="blue" style={{ fontWeight: 600 }}>{c}</Tag>,
     },
-    { title: '业务员', dataIndex: 'salesperson_name', key: 'sp', width: 80 },
-    { title: '币种', dataIndex: 'currency', key: 'currency', width: 60 },
+    {
+      title: '时间', key: 'time', width: 110,
+      render: (_: any, r: any) => r.tx_date
+        ? `${dayjs(r.tx_date).format('MM-DD')}${r.tx_time ? ' ' + r.tx_time : ''}`
+        : '—',
+    },
+    {
+      title: '收/付', key: 'io', width: 55,
+      render: (_: any, r: any) => r._rowKind === 'purchase' ? null : r.type === 'expense' ? <Tag color="red">付</Tag> : <Tag color="green">收</Tag>,
+    },
+    { title: '币种', dataIndex: 'currency', key: 'currency', width: 60, render: (v: string) => v || '—' },
+    { title: '金额', dataIndex: 'amount', key: 'amt', width: 95, render: (v: number) => v != null ? v.toLocaleString() : '—' },
+    { title: '汇率', dataIndex: 'exchange_rate', key: 'rate', width: 65, render: (v: number) => v != null ? v : '—' },
+    { title: '理论成本', dataIndex: 'theoretical_cost', key: 'tc', width: 100, render: (v: number) => v != null ? `${v.toLocaleString()} RMB` : '—' },
     {
       title: '报价', dataIndex: 'quoted_price', key: 'price', width: 90,
-      render: (v: number) => v != null ? v.toLocaleString() : '—',
+      render: (v: number, r: any) => r._showPrice ? (v != null ? v.toLocaleString() : '—') : '',
     },
     {
       title: '实际支出', dataIndex: 'actual_cost', key: 'cost', width: 90,
-      render: (v: number) => v != null ? v.toLocaleString() : '—',
+      render: (v: number, r: any) => r._showPrice ? (v != null ? v.toLocaleString() : '—') : '',
     },
     {
-      title: '存款', dataIndex: 'customer_deposit', key: 'deposit', width: 100,
+      title: '利润', dataIndex: 'profit', key: 'profit', width: 85,
       render: (v: number, r: any) => {
-        if (!v) return '—';
-        if (r._deposit_applied > 0 && r._deposit_applied >= v - 0.01) return <Tag color="default">已使用 {v.toLocaleString()}</Tag>;
-        if (r._deposit_applied > 0) return <span>{v.toLocaleString()} <Tag color="processing" style={{ fontSize: 11 }}>已用{r._deposit_applied.toLocaleString()}</Tag></span>;
-        return <span style={{ color: '#1677ff' }}>{v.toLocaleString()}</span>;
-      },
-    },
-    {
-      title: '已收款', dataIndex: 'total_received', key: 'received', width: 90,
-      render: (v: number) => v != null ? <span style={{ color: '#52c41a' }}>{v.toLocaleString()}</span> : '—',
-    },
-    {
-      title: '待补款', dataIndex: 'shortfall', key: 'shortfall', width: 100,
-      render: (v: number) => {
-        if (v > 0) return <Tag color="error">⚠️ 差 {v.toLocaleString()}</Tag>;
-        if (v <= 0 && v != null) return <Tag color="success">✓ 已收齐</Tag>;
-        return '—';
-      },
-    },
-    {
-      title: '采购利润', dataIndex: 'profit', key: 'profit', width: 100,
-      render: (v: number) => {
-        if (v == null) return '—';
+        if (!r._showPrice || v == null) return '';
         return <span style={{ fontWeight: 600, color: v >= 0 ? '#52c41a' : '#ff4d4f' }}>{v >= 0 ? '+' : ''}{v.toLocaleString()}</span>;
       },
     },
     {
-      title: '状态', dataIndex: 'status', key: 'status', width: 80,
-      render: (s: string) => s === 'completed' ? <Tag color="green">已完成</Tag> : <Tag color="blue">进行中</Tag>,
+      title: '存款', dataIndex: 'customer_deposit', key: 'deposit', width: 90,
+      render: (v: number, r: any) => {
+        if (!r._showPrice || !v) return '';
+        return <span style={{ color: '#1677ff' }}>{v.toLocaleString()}</span>;
+      },
     },
-    { title: '备注', dataIndex: 'notes', key: 'notes', width: 150, ellipsis: true, render: (v: string) => v || '—' },
+    { title: '备注', dataIndex: 'notes', key: 'notes', width: 160, ellipsis: true, render: (v: string) => v || '—' },
     {
-      title: '操作', key: 'actions', width: 100, fixed: 'right' as const,
-      render: (_: any, r: PurchaseSummary) => (
+      title: '公户', key: 'pub', width: 55,
+      render: (_: any, r: any) => r.is_public ? <Tag color="gold">公户</Tag> : '',
+    },
+    {
+      title: '状态', key: 'status', width: 130,
+      render: (_: any, r: any) => {
+        if (r._rowKind === 'purchase') {
+          if (r.shortfall > 1) return <Tag color="red">待补{Math.round(r.shortfall * 100) / 100}</Tag>;
+          return <Tag>未打款</Tag>;
+        }
+        if (!r._purchase) return <Tag>未匹配</Tag>;
+        if (r.shortfall > 1) return <Tag color="red">待补{Math.round(r.shortfall * 100) / 100}</Tag>;
+        return <Tag color="green">已匹配</Tag>;
+      },
+    },
+    {
+      title: '归属月份', key: 'bm', width: 120,
+      render: (_: any, r: any) => (r._showPrice && r._purchase) ? (
+        <DatePicker
+          picker="month" size="small" allowClear
+          value={r._purchase.biz_month ? dayjs(r._purchase.biz_month) : undefined}
+          placeholder={r.tx_date ? r.tx_date.slice(0, 7) : ''}
+          style={{ width: 110 }}
+          onChange={async (d) => {
+            await supabase.from('purchases').update({ biz_month: d ? d.format('YYYY-MM') : null, updated_at: new Date().toISOString() }).eq('id', r._purchase.id);
+            message.success(d ? '已设置归属月份' : '已恢复自动');
+            loadData();
+          }}
+        />
+      ) : '',
+    },
+    {
+      title: '操作', key: 'actions', width: 90,
+      render: (_: any, r: any) => r._rowKind === 'purchase' || r._purchase ? (
         <Space>
-          <Button size="small" icon={<EditOutlined />} onClick={() => openEdit(r)} />
-          <Popconfirm title="确定删除?" onConfirm={() => deleteRow(r.id)}>
+          <Button size="small" icon={<EditOutlined />} onClick={() => openEdit(r._purchase)} />
+          <Popconfirm title="确定删除?" onConfirm={() => deleteRow(r._purchase.id)}>
             <Button size="small" danger icon={<DeleteOutlined />} />
           </Popconfirm>
         </Space>
-      ),
+      ) : null,
+    },
+  ];
+
+  // 换汇款项流水列
+  const exchangeColumns = [
+    {
+      title: '时间', key: 'time', width: 110,
+      render: (_: any, r: any) => `${dayjs(r.transaction_date).format('MM-DD')}${r.transaction_time ? ' ' + r.transaction_time : ''}`,
+    },
+    { title: '出账户', dataIndex: 'from_acc_name', key: 'from', width: 100, render: (v: string) => v || '—' },
+    { title: '入账户', dataIndex: 'to_acc_name', key: 'to', width: 100, render: (v: string) => v || '—' },
+    { title: '汇率', dataIndex: 'exchange_rate', key: 'rate', width: 70, render: (v: number) => v != null ? v : '—' },
+    {
+      title: '出金额', key: 'famt', width: 110,
+      render: (_: any, r: any) => r.from_amount != null ? `${r.from_amount.toLocaleString()}${r.from_currency || ''}` : '—',
+    },
+    {
+      title: '入金额', key: 'tamt', width: 110,
+      render: (_: any, r: any) => r.to_amount != null ? `${r.to_amount.toLocaleString()}${r.to_currency || ''}` : '—',
+    },
+    { title: '理论成本', dataIndex: 'theoretical_cost', key: 'tc', width: 100, render: (v: number) => v != null ? `${v.toLocaleString()} RMB` : '—' },
+    { title: '备注', dataIndex: 'notes', key: 'notes', ellipsis: true, render: (v: string) => v || '—' },
+    {
+      title: '公户', key: 'pub', width: 55,
+      render: (_: any, r: any) => r.is_public ? <Tag color="gold">公户</Tag> : '',
     },
   ];
 
@@ -586,7 +786,7 @@ export default function AdminPurchases() {
             setBatchOpen(true);
           }}>批量添加</Button>
           <Button loading={matchLoading} onClick={autoMatchAll}>一键自动匹配</Button>
-          <Button icon={<ExportOutlined />} onClick={handleExport}>导出CSV</Button>
+          <Button icon={<ExportOutlined />} onClick={handleExport}>导出Excel</Button>
           <Button onClick={async () => {
             const monthStart = dayjs().startOf('month').toISOString();
             const ids = data.filter(d => d.status === 'in_progress').map(d => d.id);
@@ -620,63 +820,6 @@ export default function AdminPurchases() {
         <Tag color="green" style={{ padding: '4px 12px', fontSize: 14 }}>已匹配 {data.filter(d => d.total_received > 0 && d.shortfall <= 1).length} 笔</Tag>
       </Space>
 
-      {/* 总览表：客户代号 打款日期 币种 汇率 理论成本 报价 实际支出 */}
-      <h3 style={{ marginBottom: 8 }}>📊 采购总览</h3>
-      <Table
-        columns={[
-          { title: '客户代号', dataIndex: 'customer_code', key: 'c', width: 100, render: (c: string) => <Tag color="blue">{c}</Tag> },
-          {
-            title: '归属月份', key: 'bm', width: 120,
-            render: (_: any, r: any) => r._showPrice ? (
-              <DatePicker
-                picker="month" size="small" allowClear
-                value={r.biz_month ? dayjs(r.biz_month) : undefined}
-                placeholder={r.tx_date ? r.tx_date.slice(0, 7) : (r.created_at || '').slice(0, 7)}
-                style={{ width: 112 }}
-                onChange={async (d) => {
-                  await supabase.from('purchases').update({ biz_month: d ? d.format('YYYY-MM') : null, updated_at: new Date().toISOString() }).eq('id', r.id);
-                  message.success(d ? '已设置归属月份' : '已恢复自动');
-                  loadData();
-                }}
-              />
-            ) : '',
-          },
-          { title: '日期', dataIndex: 'tx_date', key: 'd', width: 100, render: (v: string) => v || '—' },
-          {
-            title: '收/付', key: 'io', width: 55,
-            render: (_: any, r: any) => r._txType === 'expense' ? <Tag color="red">付</Tag> : r.tx_date ? <Tag color="green">收</Tag> : null,
-          },
-          { title: '币种', dataIndex: 'tx_currency', key: 'cur', width: 60, render: (v: string) => v || '—' },
-          { title: '金额', dataIndex: 'tx_amount', key: 'amt', width: 90, render: (v: number) => v != null ? v.toLocaleString() : '—' },
-          { title: '汇率', dataIndex: 'tx_rate', key: 'rate', width: 70, render: (v: number) => v != null ? v : '—' },
-          { title: '理论成本', dataIndex: 'tx_cost', key: 'tc', width: 100, render: (v: number) => v != null ? `${v.toLocaleString()} RMB` : '—' },
-          { title: '报价', key: 'qp', width: 90, render: (_: any, r: any) => r._showPrice ? (r.quoted_price != null ? r.quoted_price.toLocaleString() : '—') : '' },
-          { title: '实际支出', key: 'ac', width: 90, render: (_: any, r: any) => r._showPrice ? (r.actual_cost != null ? r.actual_cost.toLocaleString() : '—') : '' },
-          { title: '存款', key: 'dp', width: 100, render: (_: any, r: any) => {
-            if (!r._showPrice || !r.customer_deposit) return '';
-            if (r._deposit_applied > 0 && r._deposit_applied >= r.customer_deposit - 0.01) return <Tag color="default">已使用 {r.customer_deposit.toLocaleString()}</Tag>;
-            return <span style={{ color: '#1677ff' }}>{r.customer_deposit.toLocaleString()}</span>;
-          }},
-          { title: '利润', key: 'pf', width: 80, render: (_: any, r: any) => r._showPrice && r.profit != null ? <span style={{ color: r.profit >= 0 ? '#52c41a' : '#ff4d4f' }}>{r.profit.toLocaleString()}</span> : '' },
-          {
-            title: '状态', key: 'st', width: 80,
-            render: (_: any, r: any) => {
-              if (!r._showPrice) return '';
-              if (r.tx_date && r.shortfall <= 1) return <Tag color="green">已匹配</Tag>;
-              if (r.shortfall > 1) return <Tag color="red">待补{r.shortfall.toLocaleString()}</Tag>;
-              if (!r.tx_date) return <Tag>未打款</Tag>;
-              return <Tag>—</Tag>;
-            },
-          },
-        ]}
-        dataSource={combinedRows}
-        rowKey={(r, i) => `${r.id}-${i}`}
-        loading={loading}
-        scroll={{ x: 1000 }}
-        pagination={{ pageSize: 30, showTotal: (t) => `共 ${t} 条` }}
-        size="small"
-        style={{ marginBottom: 24 }}
-      />
 
       {/* 筛选 */}
       <Space wrap style={{ marginBottom: 16 }}>
@@ -699,96 +842,51 @@ export default function AdminPurchases() {
         />
       </Space>
 
-      {/* 区域一：已匹配采购单 */}
-      <h3 style={{ marginBottom: 8, color: '#52c41a' }}>✅ 已匹配采购单</h3>
-      <Table
-        columns={columns}
-        dataSource={data.filter(d => d.total_received > 0 && d.shortfall <= 1)}
-        rowKey="id"
-        loading={loading}
-        scroll={{ x: 1100 }}
-        pagination={false}
-        size="small"
-        style={{ marginBottom: 24 }}
-        expandable={{
-          expandedRowRender: (record: PurchaseSummary) => (
-            <LinkedTransactions purchaseId={record.id} customerId={record.customer_id} />
-          ),
-          rowExpandable: () => true,
-        }}
-        locale={{ emptyText: '暂无已匹配采购单' }}
-      />
+      {/* 板块1：采购总览（按业务员分组：同业务员的客户排一起，客户内按打款时间；匹配不上的采购数据在流水下面） */}
+      <h3 style={{ marginBottom: 8 }}>📊 采购总览</h3>
+      {(() => {
+        const groups: { spId: string; spName: string; rows: any[] }[] = [];
+        combinedRows.forEach(r => {
+          let g = groups.find(x => x.spId === r.salesperson_id);
+          if (!g) { g = { spId: r.salesperson_id, spName: r.salesperson_name, rows: [] }; groups.push(g); }
+          g.rows.push(r);
+        });
+        if (groups.length === 0) {
+          return <div style={{ color: '#999', marginBottom: 24 }}>当月暂无涉及采购的流水和采购单</div>;
+        }
+        return groups.map(g => (
+          <div key={g.spId || 'none'} style={{ marginBottom: 24 }}>
+            <h4 style={{ margin: '0 0 8px 0', color: '#1677ff' }}>👤 业务员：{g.spName}</h4>
+            <Table
+              columns={overviewColumns}
+              dataSource={g.rows}
+              rowKey={(r, i) => `${r._rowKind}-${r.tx_id || r.purchase_id || 'n'}-${i}`}
+              loading={loading}
+              scroll={{ x: 1400 }}
+              pagination={false}
+              size="small"
+              expandable={{
+                expandedRowRender: (r: any) => r._purchase ? (
+                  <LinkedTransactions purchaseId={r._purchase.id} customerId={r.customer_id} />
+                ) : null,
+                rowExpandable: (r: any) => !!r._purchase,
+              }}
+            />
+          </div>
+        ));
+      })()}
 
-      {/* 区域二：待补款采购单 */}
-      <h3 style={{ marginBottom: 8, color: '#ff4d4f' }}>🔴 待补款 / 未匹配采购单</h3>
+      {/* 板块2：换汇款项流水 */}
+      <h3 style={{ marginBottom: 8 }}>💱 换汇款项流水</h3>
       <Table
-        columns={columns.map(c => c.key === 'shortfall' ? {
-          ...c,
-          title: '待补款/操作',
-          width: 160,
-          render: (v: number, r: PurchaseSummary) => (
-            <Space size="small">
-              {v > 1 ? <Tag color="error">⚠️ 差 {v.toLocaleString()}</Tag>
-               : r.total_received === 0 ? <Tag color="default">未打款</Tag>
-               : <Tag color="success">✓ 已收齐</Tag>}
-              <Popconfirm title="确认补款已完成?" onConfirm={async () => {
-                await supabase.from('purchases').update({ status: 'completed', updated_at: new Date().toISOString() }).eq('id', r.id);
-                message.success('已标记完成');
-                loadData();
-              }}>
-                <Button size="small" type="link" style={{ padding: 0 }}>完成补款</Button>
-              </Popconfirm>
-            </Space>
-          ),
-        } : c)}
-        dataSource={data.filter(d => d.shortfall > 1 || d.total_received === 0)}
+        columns={exchangeColumns}
+        dataSource={exchangeRows}
         rowKey="id"
         loading={loading}
-        scroll={{ x: 1100 }}
-        pagination={false}
+        scroll={{ x: 1000 }}
+        pagination={{ pageSize: 30 }}
         size="small"
-        style={{ marginBottom: 24 }}
-        expandable={{
-          expandedRowRender: (record: PurchaseSummary) => (
-            <LinkedTransactions purchaseId={record.id} customerId={record.customer_id} />
-          ),
-          rowExpandable: () => true,
-        }}
-        locale={{ emptyText: '暂无待补款采购单' }}
-      />
-
-      {/* 区域三：未关联流水 */}
-      <h3 style={{ marginBottom: 8, color: '#1677ff' }}>📋 未关联流水（待匹配）</h3>
-      <Table
-        columns={[
-          { title: '日期', dataIndex: 'transaction_date', key: 'date', width: 100 },
-          {
-            title: '客户', dataIndex: 'customer_id', key: 'cust', width: 100,
-            render: (_: any, r: any) => {
-              const c = customers.find(x => x.id === r.customer_id);
-              return c ? <Tag color="blue">{c.code}</Tag> : '—';
-            },
-          },
-          { title: '币种', dataIndex: 'currency', key: 'cur', width: 60 },
-          { title: '金额', dataIndex: 'amount', key: 'amt', width: 100, render: (v: number) => v?.toLocaleString() },
-          { title: '理论成本', dataIndex: 'theoretical_cost', key: 'tc', width: 100, render: (v: number) => v != null ? `${v.toLocaleString()} RMB` : '—' },
-          {
-            title: '业务类型', dataIndex: 'business_type', key: 'bt', width: 70,
-            render: (t: string) => t === 'purchase' ? <Tag color="purple">采购</Tag> : <Tag>{t || '—'}</Tag>,
-          },
-          { title: '备注', dataIndex: 'notes', key: 'notes', ellipsis: true, render: (v: string) => v || '—' },
-        ]}
-        dataSource={(() => {
-          // 只显示未关联的（purchase_id 为 null）+ 按月份过滤
-          let unlinked = purchaseTxs.filter((t: any) => !t.purchase_id);
-          if (filterMonth) unlinked = unlinked.filter((t: any) => (t.transaction_date || '').startsWith(filterMonth));
-          return unlinked;
-        })()}
-        rowKey="id"
-        loading={loading}
-        pagination={false}
-        size="small"
-        locale={{ emptyText: '暂无未关联流水' }}
+        locale={{ emptyText: '当月暂无换汇流水' }}
       />
 
       {/* 新增/编辑弹窗 */}

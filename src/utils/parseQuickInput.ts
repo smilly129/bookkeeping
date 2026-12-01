@@ -2,6 +2,7 @@ import dayjs from 'dayjs';
 
 export interface ParseResult {
   transaction_date: string;
+  transaction_time: string | null;  // HH:mm，可空
   type: 'expense' | 'income';
   currency: string;
   amount: number;
@@ -51,6 +52,7 @@ export function parseQuickInput(
 ): ParseResult {
   const warnings: string[] = [];
   let dateStr = '';
+  let timeStr: string | null = null;
   let type: 'expense' | 'income' = 'income';
   let currencyCode = '';
   let amountNum = 0;
@@ -87,6 +89,13 @@ export function parseQuickInput(
   }
   if (!dateStr) dateStr = dayjs().format('YYYY-MM-DD');
 
+  // 1.5 时间（可选，精确到时分）
+  let timeMatch = t.match(/(\d{1,2})[:：点](\d{2})/);
+  if (timeMatch) {
+    timeStr = `${timeMatch[1].padStart(2, '0')}:${timeMatch[2]}`;
+    t = t.replace(timeMatch[0], ' ');
+  }
+
   // 2. 方向
   if (t.match(/^[-－]/) || t.includes('付')) {
     type = 'expense';
@@ -97,10 +106,21 @@ export function parseQuickInput(
     t = t.replace(/收/g, ' ');
   }
 
-  // 3. 提取金额（独立数字，不跟字母连在一起）
-  // 匹配前面是空格/开头、后面是空格/结尾/中文的数字
-  const amountMatch = t.match(/(?:^|[\s,，])(\d[\d,.]*)(?:[\s,，]|$|[^\d])/);
-  if (amountMatch) {
+  // 3. 汇率：显式「汇率87.7」写法优先
+  const rateExplicit = t.match(/汇率\s*[:：]?\s*(\d[\d.]*)/);
+  if (rateExplicit) {
+    const v = parseFloat(rateExplicit[1].replace(/,/g, ''));
+    if (v > 0 && v <= 100) exchangeRate = v;
+    t = t.replace(rateExplicit[0], ' ');
+  }
+
+  // 4. 提取金额（独立数字，不跟字母连在一起）
+  const numMatches = [...t.matchAll(/(?:^|[\s,，])(\d[\d,.]*)(?:[\s,，]|$|[^\d])/g)];
+  if (numMatches.length > 0) {
+    const nums = numMatches.map(m => parseFloat(m[1].replace(/,/g, '')));
+    // 最大的独立数字超过100 → 金额取最大的（如「1999 500000」金额是500000）；否则取第一个
+    const largest = Math.max(...nums);
+    const amountMatch = largest > 100 ? numMatches[nums.indexOf(largest)] : numMatches[0];
     amountNum = parseFloat(amountMatch[1].replace(/,/g, ''));
     t = t.replace(amountMatch[1], ' ');
   } else {
@@ -115,11 +135,16 @@ export function parseQuickInput(
     }
   }
 
-  // 如果还有独立的数字，当作汇率
-  const rateMatch = t.match(/(?:^|[\s,，])(\d[\d,.]*)(?:[\s,，]|$|[^\d])/);
-  if (rateMatch && amountNum > 0) {
-    exchangeRate = parseFloat(rateMatch[1].replace(/,/g, ''));
-    t = t.replace(rateMatch[1], ' ');
+  // 5. 其余独立数字：只有 ≤100 才当汇率（1999 这类是备注不是汇率），>100 留在文本里进备注
+  if (exchangeRate == null && amountNum > 0) {
+    const rateMatch = t.match(/(?:^|[\s,，])(\d[\d,.]*)(?:[\s,，]|$|[^\d])/);
+    if (rateMatch) {
+      const v = parseFloat(rateMatch[1].replace(/,/g, ''));
+      if (v > 0 && v <= 100) {
+        exchangeRate = v;
+        t = t.replace(rateMatch[1], ' ');
+      }
+    }
   }
 
   // 4. 匹配币种
@@ -159,6 +184,7 @@ export function parseQuickInput(
 
   return {
     transaction_date: dateStr,
+    transaction_time: timeStr,
     type,
     currency: currencyCode,
     amount: amountNum,
@@ -176,6 +202,7 @@ function parsePlusFormat(
   customers: CustomerInfo[], defaultUserId: string, warnings: string[],
 ): ParseResult {
   let dateStr = dayjs().format('YYYY-MM-DD');
+  let timeStr: string | null = null;
   let type: 'expense' | 'income' = 'income';
   let currencyCode = 'RUB';
   let amountNum = 0;
@@ -188,13 +215,26 @@ function parsePlusFormat(
     const p = part.trim();
     let dm = p.match(/^(\d{1,2})[.\/月](\d{1,2})/);
     if (dm) { dateStr = `${dayjs().year()}-${dm[1].padStart(2, '0')}-${dm[2].padStart(2, '0')}`; continue; }
+    let tm = p.match(/^(\d{1,2})[:：点](\d{2})$/);
+    if (tm) { timeStr = `${tm[1].padStart(2, '0')}:${tm[2]}`; continue; }
     if (p === '收' || p.includes('收')) { type = 'income'; continue; }
     if (p === '付' || p.includes('付') || p.startsWith('-')) { type = 'expense'; continue; }
+    let re = p.match(/^汇率\s*[:：]?\s*(\d[\d.]*)$/);
+    if (re) {
+      const v = parseFloat(re[1].replace(/,/g, ''));
+      if (v > 0 && v <= 100) exchangeRate = v;
+      else notesPart += (notesPart ? ' ' : '') + p;
+      continue;
+    }
     let am = p.match(/^-?(\d[\d,.]*)/);
     if (am) {
       const v = parseFloat(am[1].replace(/,/g, ''));
       if (amountNum === 0) { amountNum = v; }
-      else if (exchangeRate == null) { exchangeRate = v; }
+      else if (exchangeRate == null) {
+        // 只有 ≤100 才当汇率，>100 是备注（如 1999）
+        if (v > 0 && v <= 100) exchangeRate = v;
+        else notesPart += (notesPart ? ' ' : '') + p;
+      }
       if (p.startsWith('-')) type = 'expense';
       continue;
     }
@@ -217,7 +257,7 @@ function parsePlusFormat(
   }
 
   return {
-    transaction_date: dateStr, type, currency: currencyCode, amount: amountNum,
+    transaction_date: dateStr, transaction_time: timeStr, type, currency: currencyCode, amount: amountNum,
     exchange_rate: exchangeRate,
     theoretical_cost: exchangeRate != null ? calcTheoretical(amountNum, exchangeRate, currencyCode) : null,
     accountName, accountId, customerCode, customerId,

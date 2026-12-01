@@ -20,15 +20,13 @@ import AdminPurchases from './AdminPurchases';
 import AdminCustomerBalances from './AdminCustomerBalances';
 import AdminAssets from './AdminAssets';
 import AdminProcurementReconcile from './AdminProcurementReconcile';
+import AdminSalesCodes from './AdminSalesCodes';
 
 const { Header, Sider, Content } = Layout;
 
+// 大框架精简：只留 数据表格 + 业务管理(采购管理/业务代号)
 const menuItems = [
-  { key: '/', icon: <DashboardOutlined />, label: '总览' },
   { key: '/records', icon: <TableOutlined />, label: '数据表格' },
-  { key: '/reconcile', icon: <CheckCircleOutlined />, label: '对账管理' },
-  { key: '/accounts', icon: <WalletOutlined />, label: '账户总表' },
-  { key: '/reports', icon: <BarChartOutlined />, label: '汇总报表' },
   { type: 'divider' as const },
   {
     key: 'sales-group',
@@ -36,14 +34,19 @@ const menuItems = [
     label: '业务管理',
     children: [
       { key: '/sales/purchases', icon: <ShoppingCartOutlined />, label: '采购管理' },
-      { key: '/sales/procurement-reconcile', icon: <CheckCircleOutlined />, label: '采购账户对账' },
-      { key: '/sales/customer-balances', icon: <AuditOutlined />, label: '客户对账' },
-      { key: '/sales/assets', icon: <PieChartOutlined />, label: '资产总表' },
-      { key: '/sales/manage', icon: <TeamOutlined />, label: '业务员/客户' },
+      { key: '/sales/codes', icon: <TeamOutlined />, label: '业务代号' },
     ],
   },
-  { type: 'divider' as const },
-  { key: '/users', icon: <UserOutlined />, label: '用户管理' },
+  // 以下页面已隐藏（代码保留，需要时恢复）
+  // { key: '/', icon: <DashboardOutlined />, label: '总览' },
+  // { key: '/reconcile', icon: <CheckCircleOutlined />, label: '对账管理' },
+  // { key: '/accounts', icon: <WalletOutlined />, label: '账户总表' },
+  // { key: '/reports', icon: <BarChartOutlined />, label: '汇总报表' },
+  // { key: '/sales/procurement-reconcile', icon: <CheckCircleOutlined />, label: '采购账户对账' },
+  // { key: '/sales/customer-balances', icon: <AuditOutlined />, label: '客户对账' },
+  // { key: '/sales/assets', icon: <PieChartOutlined />, label: '资产总表' },
+  // { key: '/sales/manage', icon: <TeamOutlined />, label: '业务员/客户' },
+  // { key: '/users', icon: <UserOutlined />, label: '用户管理' },
 ];
 
 export default function AdminLayout() {
@@ -127,6 +130,7 @@ export default function AdminLayout() {
             <Route path="/users" element={<AdminUsers />} />
             <Route path="/sales/manage" element={<AdminSalesManage />} />
             <Route path="/sales/purchases" element={<AdminPurchases />} />
+            <Route path="/sales/codes" element={<AdminSalesCodes />} />
             <Route path="/sales/procurement-reconcile" element={<AdminProcurementReconcile />} />
             <Route path="/sales/customer-balances" element={<AdminCustomerBalances />} />
             <Route path="/sales/assets" element={<AdminAssets />} />

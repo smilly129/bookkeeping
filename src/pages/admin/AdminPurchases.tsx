@@ -287,6 +287,20 @@ export default function AdminPurchases() {
     setModalOpen(true);
   };
 
+  // 按客户代号前缀匹配业务员（业务代号，如 lxd → lxd6944/lxd4010/lxd2535），取前缀最长的一个
+  const findSpByCode = (code: string) => {
+    const c = (code || '').toUpperCase();
+    let best: Salesperson | null = null;
+    let bestLen = 0;
+    salespersons.forEach(sp => {
+      (sp.codes || '').split(/[,，\s]+/).filter(Boolean).forEach(k => {
+        const ku = k.toUpperCase();
+        if (c.startsWith(ku) && ku.length > bestLen) { best = sp; bestLen = ku.length; }
+      });
+    });
+    return best;
+  };
+
   // 查找或自动创建客户（单独新增和批量添加共用）
   const ensureCustomer = async (code: string, spId: string): Promise<{ custId: string; salespersonId: string; created: boolean }> => {
     const found = customers.find(c => c.code.toUpperCase() === code.toUpperCase());
@@ -357,8 +371,8 @@ export default function AdminPurchases() {
     if (!code) { message.error('请输入客户代号'); return; }
     if (!form.currency) { message.error('请选择币种'); return; }
 
-    // 查找或自动创建客户
-    const { custId, salespersonId } = await ensureCustomer(code, salespersons[0]?.id || '');
+    // 查找或自动创建客户（代号前缀优先归属业务员）
+    const { custId, salespersonId } = await ensureCustomer(code, findSpByCode(code)?.id || salespersons[0]?.id || '');
 
     const payload: any = {
       customer_id: custId,
@@ -442,19 +456,20 @@ export default function AdminPurchases() {
     let ok = 0, newCust = 0, matched = 0;
     const errors: string[] = [];
     // 同一批里相同代号只创建一次客户
-    const custCache = new Map<string, { custId: string; created: boolean }>();
+    const custCache = new Map<string, { custId: string; created: boolean; spId: string }>();
     for (const r of valid) {
       try {
         let entry = custCache.get(r.code);
         if (!entry) {
-          const res = await ensureCustomer(r.code, spId);
-          entry = { custId: res.custId, created: res.created };
+          const rowSp = findSpByCode(r.code)?.id || spId; // 代号前缀优先归属业务员
+          const res = await ensureCustomer(r.code, rowSp);
+          entry = { custId: res.custId, created: res.created, spId: res.salespersonId };
           custCache.set(r.code, entry);
         }
         if (entry.created) newCust++;
         const { data: inserted, error: insertErr } = await supabase.from('purchases').insert({
           customer_id: entry.custId,
-          salesperson_id: spId,
+          salesperson_id: entry.spId,
           currency: batchForm.currency,
           quoted_price: r.quoted,
           actual_cost: r.actual,

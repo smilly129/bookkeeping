@@ -56,19 +56,42 @@ export default function AdminSalesCodes() {
     load();
   };
 
+  // 按代号前缀把所有客户重新归属到对应业务员（前缀最长者优先）
+  const reassignAll = async () => {
+    const { data: custs } = await supabase.from('customers').select('id, code, salesperson_id');
+    if (!custs || custs.length === 0) { message.info('暂无客户'); return; }
+    const rules: { sp: Salesperson; key: string; len: number }[] = [];
+    salespersons.forEach(sp => {
+      (sp.codes || '').split(/[,，\s]+/).filter(Boolean).forEach(k => rules.push({ sp, key: k.toUpperCase(), len: k.length }));
+    });
+    let moved = 0;
+    for (const c of custs) {
+      const code = (c.code || '').toUpperCase();
+      let best: { sp: Salesperson; len: number } | null = null;
+      rules.forEach(r => { if (code.startsWith(r.key) && (!best || r.len > best.len)) best = { sp: r.sp, len: r.len }; });
+      if (best && c.salesperson_id !== best.sp.id) {
+        await supabase.from('customers').update({ salesperson_id: best.sp.id }).eq('id', c.id);
+        moved++;
+      }
+    }
+    message.success(`按代号重新归属完成：调整了 ${moved} 个客户`);
+    load();
+  };
+
   return (
     <div>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16, flexWrap: 'wrap', gap: 8 }}>
         <h2 style={{ margin: 0 }}>🏷️ 业务代号</h2>
         <Space>
-          <Input placeholder="业务员名字，如：LXD" value={newName} onChange={(e) => setNewName(e.target.value)} style={{ width: 180 }} />
-          <Input placeholder="代号，逗号分开，如：LXD 或 ZQ,HZQ" value={newCodes} onChange={(e) => setNewCodes(e.target.value)} style={{ width: 220 }} />
+          <Input placeholder="业务员名字，如：林晓丹" value={newName} onChange={(e) => setNewName(e.target.value)} style={{ width: 180 }} />
+          <Input placeholder="代号前缀，逗号分开，如：lxd 或 zq,hzq" value={newCodes} onChange={(e) => setNewCodes(e.target.value)} style={{ width: 220 }} />
           <Button type="primary" icon={<PlusOutlined />} onClick={addSp}>新增业务员</Button>
+          <Button onClick={reassignAll}>按代号重新归属全部客户</Button>
         </Space>
       </div>
 
       <div style={{ marginBottom: 12, color: '#888', fontSize: 13 }}>
-        💡 代号的作用：客户代号以某个代号开头（如 LXD6944、HZQ0334），新增客户时会自动挂到对应的业务员名下；采购管理总览和导出也按这个业务员分组。
+        💡 代号是前缀：填 lxd 后，lxd6944、lxd4010、lxd2535 都会自动归到该业务员（不分大小写）。新增客户时自动归属；已存在的旧客户点「按代号重新归属全部客户」一键调整。采购管理总览和导出按这个业务员分组。
       </div>
 
       <Table

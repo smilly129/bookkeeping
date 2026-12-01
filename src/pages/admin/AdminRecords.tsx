@@ -450,10 +450,19 @@ export default function AdminRecords() {
     return accName;
   };
 
-  // 按客户代号前缀匹配业务员（业务代号，如 LXD / ZQ,HZQ）
+  // 按客户代号前缀匹配业务员（业务代号，如 lxd → lxd6944/lxd4010/lxd2535）
+  // 多个业务员代号都匹配时，取前缀最长的一个
   const findSpByCode = (code: string) => {
     const c = (code || '').toUpperCase();
-    return salespersons.find(sp => (sp.codes || '').split(/[,，\s]+/).filter(Boolean).some(k => c.startsWith(k.toUpperCase()))) || null;
+    let best: Salesperson | null = null;
+    let bestLen = 0;
+    salespersons.forEach(sp => {
+      (sp.codes || '').split(/[,，\s]+/).filter(Boolean).forEach(k => {
+        const ku = k.toUpperCase();
+        if (c.startsWith(ku) && ku.length > bestLen) { best = sp; bestLen = ku.length; }
+      });
+    });
+    return best;
   };
 
   // 命名清关公司: 备注写「付超光速」也算清关支出

@@ -669,23 +669,13 @@ export default function AdminPurchases() {
     message.success('导出成功');
   };
 
-  // 采购总览列：匹配的采购数据和流水同一行；匹配不上的采购数据单独一行
+  // 采购总览列：以流水为基础，匹配的采购数据并在同一行；匹配不上的采购数据单独一行（流水列留空）
   const overviewColumns = [
     {
       title: '客户代号', dataIndex: 'customer_code', key: 'customer', width: 110,
       render: (c: string, r: any) => r._rowKind === 'purchase'
         ? <Tag color="orange" style={{ fontWeight: 600 }}>{c} 采购单</Tag>
         : <Tag color="blue" style={{ fontWeight: 600 }}>{c}</Tag>,
-    },
-    {
-      title: '时间', key: 'time', width: 110,
-      render: (_: any, r: any) => r.tx_date
-        ? `${dayjs(r.tx_date).format('MM-DD')}${r.tx_time ? ' ' + r.tx_time : ''}`
-        : '—',
-    },
-    {
-      title: '收/付', key: 'io', width: 55,
-      render: (_: any, r: any) => r._rowKind === 'purchase' ? null : r.type === 'expense' ? <Tag color="red">付</Tag> : <Tag color="green">收</Tag>,
     },
     { title: '币种', dataIndex: 'currency', key: 'currency', width: 60, render: (v: string) => v || '—' },
     { title: '金额', dataIndex: 'amount', key: 'amt', width: 95, render: (v: number) => v != null ? v.toLocaleString() : '—' },
@@ -729,22 +719,6 @@ export default function AdminPurchases() {
         if (r.shortfall > 1) return <Tag color="red">待补{Math.round(r.shortfall * 100) / 100}</Tag>;
         return <Tag color="green">已匹配</Tag>;
       },
-    },
-    {
-      title: '归属月份', key: 'bm', width: 120,
-      render: (_: any, r: any) => (r._showPrice && r._purchase) ? (
-        <DatePicker
-          picker="month" size="small" allowClear
-          value={r._purchase.biz_month ? dayjs(r._purchase.biz_month) : undefined}
-          placeholder={r.tx_date ? r.tx_date.slice(0, 7) : ''}
-          style={{ width: 110 }}
-          onChange={async (d) => {
-            await supabase.from('purchases').update({ biz_month: d ? d.format('YYYY-MM') : null, updated_at: new Date().toISOString() }).eq('id', r._purchase.id);
-            message.success(d ? '已设置归属月份' : '已恢复自动');
-            loadData();
-          }}
-        />
-      ) : '',
     },
     {
       title: '操作', key: 'actions', width: 90,

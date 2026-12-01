@@ -159,12 +159,14 @@ export default function AdminPurchases() {
     const spMap = new Map(spList.map(s => [s.id, s.name]));
 
     // 当月流水：业务类型是采购/换汇的（与采购单创建时间无关；买美金这类不算）
+    // 注意月末不能用写死的31号（11月只有30天），用真实月末日期
     const month = filterMonth || dayjs().format('YYYY-MM');
+    const monthEnd = dayjs(`${month}-01`).endOf('month').format('YYYY-MM-DD');
     const { data: monthTxs } = await supabase.from('transactions').select(`
       *, from_acc:from_account_id(name), to_acc:to_account_id(name)
     `).in('business_type', ['purchase', 'exchange'])
       .gte('transaction_date', `${month}-01`)
-      .lte('transaction_date', `${month}-31`)
+      .lte('transaction_date', monthEnd)
       .eq('is_deleted', false)
       .order('transaction_date', { ascending: true })
       .order('transaction_time', { ascending: true });

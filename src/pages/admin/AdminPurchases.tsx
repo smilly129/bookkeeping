@@ -352,6 +352,49 @@ export default function AdminPurchases() {
     return best;
   };
 
+  // 客户整体分配：单笔对不上但总数对得上（差1元内）时，按时间顺序把流水分配给采购单
+  const autoAllocateCustomer = async (custId: string): Promise<{ linked: number; purchases: number } | null> => {
+    const [{ data: txs }, { data: ps }] = await Promise.all([
+      supabase.from('transactions').select('id, transaction_date, theoretical_cost, amount')
+        .eq('customer_id', custId).eq('business_type', 'purchase').eq('is_deleted', false)
+        .is('purchase_id', null).order('transaction_date', { ascending: true }),
+      supabase.from('purchase_summary').select('id, quoted_price, shortfall, created_at')
+        .eq('customer_id', custId).eq('status', 'in_progress').order('created_at', { ascending: true }),
+    ]);
+    const unlinked = (txs || []).filter((t: any) => (t.theoretical_cost || t.amount || 0) > 0);
+    const pending = (ps || []).filter((p: any) => p.shortfall > 1 && p.quoted_price > 0);
+    if (unlinked.length === 0 || pending.length === 0) return null;
+    const txSum = unlinked.reduce((s, t) => s + (t.theoretical_cost || t.amount || 0), 0);
+    const qSum = pending.reduce((s, p) => s + p.quoted_price, 0);
+    if (Math.abs(txSum - qSum) > 1) return null; // 总数对不上，不分配
+
+    // 按累计流水对累计报价切分：流水顺序分配，单张差出来的记存款/待补
+    const alloc = new Map<string, string[]>();
+    let qIdx = 0;
+    let cumQ = pending[0].quoted_price;
+    let cumT = 0;
+    unlinked.forEach((t: any) => {
+      const c = t.theoretical_cost || t.amount || 0;
+      cumT += c;
+      const pId = pending[Math.min(qIdx, pending.length - 1)].id;
+      if (!alloc.has(pId)) alloc.set(pId, []);
+      alloc.get(pId)!.push(t.id);
+      // 累计流水达到当前累计报价（容差1元）且后面还有单 → 切到下一张
+      while (qIdx < pending.length - 1 && cumT >= cumQ - 1) {
+        qIdx++;
+        cumQ += pending[qIdx].quoted_price;
+      }
+    });
+    let linked = 0;
+    for (const [pId, ids] of alloc) {
+      for (const id of ids) {
+        await supabase.from('transactions').update({ purchase_id: pId }).eq('id', id);
+        linked++;
+      }
+    }
+    return { linked, purchases: alloc.size };
+  };
+
   // 自动匹配该客户未关联的采购流水（子集匹配，不限日期，容差1元内自动关联）
   const autoMatchPurchase = async (purchaseId: string, custId: string, quotedPrice: number): Promise<{ kind: 'success' | 'warning' | 'info' | ''; text: string; count: number }> => {
     const { data: matchTxs } = await supabase.from('transactions')
@@ -369,6 +412,11 @@ export default function AdminPurchases() {
       }
       const deposit = match.totalCost > quotedPrice ? `（客户多打 ${(match.totalCost - quotedPrice).toFixed(2)}元，记为存款）` : '';
       return { kind: 'success', text: `已自动关联 ${match.ids.length} 笔流水（合计${match.totalCost.toFixed(2)}元）${deposit}`, count: match.ids.length };
+    }
+    // 单笔对不上：试试客户整体分配（打款总数≈报价总数时按顺序分配，单张差额记存款/待补）
+    const allocRes = await autoAllocateCustomer(custId);
+    if (allocRes) {
+      return { kind: 'success', text: `总数对上，已自动分配：${allocRes.linked} 笔流水关联到 ${allocRes.purchases} 张采购单（单张差额自动记存款/待补）`, count: allocRes.linked };
     }
     const totalCost = txs.reduce((s, t) => s + t.cost, 0);
     if (totalCost > quotedPrice) {

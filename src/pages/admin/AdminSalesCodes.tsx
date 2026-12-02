@@ -71,6 +71,8 @@ export default function AdminSalesCodes() {
       rules.forEach(r => { if (code.startsWith(r.key) && (!best || r.len > best.len)) best = { sp: r.sp, len: r.len }; });
       if (best && c.salesperson_id !== best.sp.id) {
         await supabase.from('customers').update({ salesperson_id: best.sp.id }).eq('id', c.id);
+        // 该客户的采购单也同步归属
+        await supabase.from('purchases').update({ salesperson_id: best.sp.id }).eq('customer_id', c.id);
         moved++;
       }
     }

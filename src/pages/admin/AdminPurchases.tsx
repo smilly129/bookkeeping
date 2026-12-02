@@ -222,13 +222,15 @@ export default function AdminPurchases() {
     const monthCustIds = new Set(flowRows.map(r => r.customer_id).filter(Boolean));
     purchases.filter(p => !(linkedMap.get(p.id) || []).length && monthCustIds.has(p.customer_id)).forEach(p => {
       const cust = custMap.get(p.customer_id);
+      // 业务员以客户当前归属为准（客户可能被按代号重新归属过）
+      const spId = cust?.salesperson_id || p.salesperson_id;
       flowRows.push({
         _rowKind: 'purchase',
         tx_id: '', tx_date: '', tx_time: '',
         customer_id: p.customer_id,
         customer_code: cust?.code || '—',
-        salesperson_id: p.salesperson_id,
-        salesperson_name: spMap.get(p.salesperson_id) || '—',
+        salesperson_id: spId,
+        salesperson_name: spMap.get(spId) || '—',
         currency: '', amount: null, exchange_rate: null, theoretical_cost: null,
         notes: p.notes || '',
         is_public: false,
